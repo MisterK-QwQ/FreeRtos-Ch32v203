@@ -3,13 +3,16 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "Utils/Fault.hpp"
+#include "Utils/Module.hpp"
 #include "ch32v20x_iwdg.h"
 #include "ch32v20x_rcc.h"
 #include "debug.h"
 
-namespace Watchdog {
+namespace {
+TaskHandle_t s_task = nullptr;
+}
 
-void Init() {
+void Watchdog::Init () {
     if (RCC_GetFlagStatus (RCC_FLAG_IWDGRST) == SET) {
         Fault::Report (Fault::WatchdogReset, __LINE__);
         RCC_ClearFlag();
@@ -23,7 +26,10 @@ void Init() {
     Fault::Panic (Fault::WatchdogInit, __LINE__);
 }
 
-void Run (void *) {
+void Watchdog::Run () {
+    // 记下自己的句柄，Kick() 通过任务通知喂狗
+    s_task = xTaskGetCurrentTaskHandle();
+
     // About two seconds at a nominal 40 kHz LSI. Allow for LSI tolerance.
     IWDG_WriteAccessCmd (IWDG_WriteAccess_Enable);
     IWDG_SetPrescaler (IWDG_Prescaler_64);
@@ -41,4 +47,8 @@ void Run (void *) {
     Fault::Panic (Fault::WatchdogInit, __LINE__);
 }
 
-}  // namespace Watchdog
+void Watchdog::Kick () {
+    if (s_task != nullptr) xTaskNotifyGive (s_task);
+}
+
+MODULE_REGISTER (Watchdog, 10);

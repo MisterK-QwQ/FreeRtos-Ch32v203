@@ -9,7 +9,9 @@
 
 - 任务栈与 TCB 全部静态分配（位于 `.bss`），关闭 FreeRTOS 动态内存
 - C++17 关闭异常、RTTI 与线程安全静态初始化：`-fabi-version=0 -fno-exceptions -fno-rtti -fno-threadsafe-statics`
-- 板级装配集中在 [User/Io/Board.cpp](User/Io/Board.cpp)：模块实例、初始化顺序、任务创建都在一处
+- 模块自动注册：新建一个类 + 一行 `MODULE_REGISTER(类名, 顺序)` 即可自动完成初始化和建任务，无需修改 `Board.cpp`
+- 设备类型即 C++ 类型：`GpioManager::Get<T>()` 按类型查询，不需要维护类型枚举
+- 板级装配集中在 [User/Io/Board.cpp](User/Io/Board.cpp)：只保留核心初始化，模块按 `order` 自动执行
 - GPIO 设备注册表 + 引脚/外设占用登记，重复占用在启动时直接报故障码
 - 统一故障通道：只输出「故障码 + 行号」，HardFault、NMI、栈溢出、断言全部接入
 - 轻量工具库：串口输出、JSON 解析/写出、串口分行、字节/文本处理、滤波、数学、绘图与脏区刷新
@@ -33,8 +35,8 @@
 
 | 区域 | 已用 | 总量 | 占比 |
 | --- | --- | --- | --- |
-| RAM | 6840 B | 20480 B | 33.4% |
-| Flash | 13916 B | 65536 B | 21.2% |
+| RAM | 7192 B | 20480 B | 35.1% |
+| Flash | 14756 B | 65536 B | 22.5% |
 
 ## 默认引脚占用
 
@@ -78,16 +80,17 @@ platform_packages =
 
 ## 默认固件做什么
 
-启动链：复位入口（[Startup/startup_ch32v20x_D6.S](Startup/startup_ch32v20x_D6.S)）准备 `.data`/`.bss` → `SystemInit()` 配 96 MHz 时钟 → `RuntimeInit()` 执行 C++ 初始化表 → `main()` → `Board::Init()` → `Board::StartTasks()` → 启动 FreeRTOS。
+启动链：复位入口（[Startup/startup_ch32v20x_D6.S](Startup/startup_ch32v20x_D6.S)）准备 `.data`/`.bss` → `SystemInit()` 配 96 MHz 时钟 → `RuntimeInit()` 执行 C++ 初始化表（同时登记所有 `MODULE_REGISTER` 模块）→ `main()` → `Board::Init()` → `Board::StartTasks()` → 启动 FreeRTOS。
 
-`Board::Init()` 依次完成：NVIC 分组、时钟更新、`Delay_Init()`、USART1 初始化并登记 PA9、按需初始化看门狗（LSI + 检查 IWDG 复位标志）、初始化 ESP8266EX 的 USART2（中断接收写入 128 字节静态 StreamBuffer）、打印引脚占用表。
+`Board::Init()` 只做核心初始化：NVIC 分组、时钟更新、`Delay_Init()`、USART1 初始化并登记 PA9，然后调用 `Module::InitAll()` 按 `order` 初始化各模块（默认：`Watchdog` order 10、`Esp8266` order 20），最后打印引脚占用表和模块清单。`Board::StartTasks()` 调用 `Module::StartAll()`，为带 `Run()` 的模块创建静态任务。
 
-`Board::StartTasks()` 创建两个静态任务：
+默认固件注册了 3 个模块：
 
-| 任务名 | 入口 | 优先级 | 栈 | 职责 |
-| --- | --- | --- | --- | --- |
-| `IWDG` | `Watchdog::Run` | 7 | 192 字（768 B） | 配置 IWDG（预分频 64、重装值 1249，按 40 kHz LSI 约 2 s），收到通知才喂狗 |
-| `Status` | `Telemetry::Run` | 6 | 512 字（2048 B） | 每 5 ms 轮询 ESP 串口并按行解析；每 500 ms 通知看门狗并汇总拒绝帧数 |
+| 模块类 | order | `Init()` | 任务名 | 优先级 | 栈 | 职责 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Watchdog` | 10 | 有 | `IWDG` | 7 | 192 字（768 B） | 配置 IWDG（预分频 64、重装值 1249，按 40 kHz LSI 约 2 s），收到通知才喂狗 |
+| `Esp8266` | 20 | 有 | — | — | — | 初始化 USART2 与中断接收，128 字节静态 StreamBuffer |
+| `Telemetry` | 30 | 无 | `Status` | 6 | 512 字（2048 B） | 每 5 ms 轮询 ESP 串口并按行解析；每 500 ms 调用 `Watchdog::Kick()` 并汇总拒绝帧数 |
 
 USART1 输出示例（`Cfg::VerboseBoot = true` 时）：
 
@@ -98,6 +101,10 @@ boot
   port=40010800 mask=000C ESP8266EX UART
   periph=40013800 Serial
   periph=40004400 ESP8266EX UART
+[module] 3 module(s), capacity 16
+  #0 Watchdog order=10 init=1 task=IWDG
+  #1 Esp8266 order=20 init=1 task=-
+  #2 Telemetry order=30 init=0 task=Status
 ```
 
 `Status` 任务对 ESP 帧的处理：
@@ -131,6 +138,7 @@ boot
 | 14 | `TaskReturned` | 任务入口函数直接 return（应死循环或 `vTaskDelete`） |
 | 16 | `WatchdogInit` | IWDG 或 LSI 初始化失败 |
 | 17 | `WatchdogReset` | 上次复位来自 IWDG（只记录，不停机） |
+| 18 | `ModuleTableFull` | 模块注册表已满（`Cfg::MaxModules`，在 `Module::InitAll()` 中报告） |
 
 ## 目录结构
 
@@ -153,14 +161,14 @@ boot
     ├── system_ch32v20x.c/h   # 系统时钟初始化
     ├── ch32v20x_it.c/h       # NMI / HardFault 进入故障通道
     ├── FRAMEWORK.md          # 框架使用说明
-    ├── App/                  # 应用模块（默认 Telemetry）
+    ├── App/                  # 应用模块（默认 Telemetry，以 MODULE_REGISTER 注册）
     ├── Io/
-    │   ├── Board.cpp/hpp     # 板级装配：模块实例、初始化顺序、任务创建
+    │   ├── Board.cpp/hpp     # 板级装配：核心初始化 + Module::InitAll / StartAll
     │   ├── Gpio.hpp          # 设备基类
     │   ├── GpioManager.cpp/hpp # GPIO 设备注册表与批量初始化
     │   ├── PinClaim.cpp/hpp  # 引脚/外设占用登记
-    │   └── Expands/          # 设备驱动（Esp8266、Watchdog、Expand.hpp）
-    └── Utils/                # 通用工具（Task、TimerUtil、Serial、Fault、JsonTool、
+    │   └── Expands/          # 设备驱动模块（Esp8266、Watchdog）
+    └── Utils/                # 通用工具（Module、Task、TimerUtil、Serial、Fault、JsonTool、
                               #   LineTool、ByteTool、TextTool、utils、Math、Vector、
                               #   DisplayGfx、Font6x8）
 ```
@@ -174,6 +182,7 @@ boot
 | `VerboseBoot` | `true` | 启动日志、引脚占用表与 IO 注册表打印 |
 | `EnableWatchdog` | `true` | 是否启用 IWDG 看门狗任务 |
 | `Esp8266Baud` | `115200` | USART2 波特率 |
+| `MaxModules` | `16` | `Module` 注册表容量（`MODULE_REGISTER` 数量上限） |
 | `MaxGpioPins` | `12` | `GpioManager` 注册表容量 |
 | `MaxPinClaims` | `12` | 引脚占用登记表容量 |
 | `MaxPeripheralClaims` | `4` | 外设占用登记表容量 |

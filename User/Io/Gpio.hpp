@@ -24,18 +24,6 @@ struct Registry;
 }
 
 /**
- * @brief 设备分类，仅作应用侧标记（框架不按它做任何判断）
- */
-enum class GpioType : uint8_t {
-    Generic = 0,   ///< 未分类
-    Wwdg = 2,      ///< 窗口看门狗
-    LED = 3,       ///< 指示灯
-    TouchKey = 4,  ///< 触摸按键
-    Wheel = 5,     ///< 编码器/轮子
-    ESP8266,       ///< Wi-Fi 模组
-};
-
-/**
  * @brief 设备的公共描述：引脚、初始化模板、回调、运行状态
  */
 class Gpio {
@@ -57,8 +45,6 @@ class Gpio {
   public:
     /// 设备名，出现在启动日志和引脚冲突提示里（最长 8 字符内最省事）
     const char *Name = "";
-    /// 应用侧分类标记
-    GpioType type = GpioType::Generic;
     /// 端口基地址，如 `GPIOA`
     GPIO_TypeDef *Periph = nullptr;
     /// 引脚配置模板，交给 `GPIO_Init`

@@ -40,6 +40,7 @@ enum Code : uint8_t {
     TaskReturned = 14,    ///< 任务入口直接 return（应死循环或 `vTaskDelete`）
     WatchdogInit = 16,    ///< IWDG 或 LSI 初始化失败
     WatchdogReset = 17,   ///< 上次复位来自 IWDG（正常记录，不断机）
+    ModuleTableFull = 18,  ///< 模块注册表满（Cfg::MaxModules）
 };
 
 /**

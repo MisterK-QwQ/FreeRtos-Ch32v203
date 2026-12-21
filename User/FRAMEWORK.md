@@ -40,64 +40,95 @@
 
 ## 3 板级装配 Board.cpp
 
-[Io/Board.cpp](Io/Board.cpp) 是整个工程的装配点，只做三件事：
+[Io/Board.cpp](Io/Board.cpp) 只保留与具体业务无关的核心启动，模块本身由 `MODULE_REGISTER` 自动登记（见下一节）：
 
-- 在匿名命名空间声明模块实例、任务存储（`Task::Storage<N>`）和任务上下文；
-- 在 `Board::Init()` 中按依赖顺序初始化硬件：NVIC 分组 → `SystemCoreClockUpdate()` → `Delay_Init()` → `Serial::Init()` → 设备初始化 → 启动自检日志；
-- 在 `Board::StartTasks()` 中创建随调度器启动的任务，并把需要的句柄放进上下文传给任务。
+1. `Board::Init()`：NVIC 分组 → `SystemCoreClockUpdate()` → `Delay_Init()` → `Serial::Init(115200)`（USART1 PA9 作为诊断输出，登记 `Serial.tx` 与 `USART1`）→ 打印 `boot` → `Module::InitAll()` 按 `order` 调用各模块的 `Init()` → 打印 `PinClaim::Report()` 与 `Module::Report()`（仅 `Cfg::VerboseBoot` 为真时）。
+2. `Board::StartTasks()`：调用 `Module::StartAll()`，按同样顺序为带 `Run()` 的模块创建静态任务。
 
-当前默认的初始化顺序：
+默认注册的 3 个模块：
 
-1. `Serial::Init(115200)`：USART1 PA9 作为诊断输出，登记 `Serial.tx` 与 `USART1`；
-2. `Watchdog::Init()`（`Cfg::EnableWatchdog` 为真时）：开启 LSI，检查上次是否为 IWDG 复位（故障码 `17`）；
-3. `Esp8266::Init()`：配置 USART2（PA2 TX / PA3 RX）并使能 RXNE 中断，接收数据进入 128 字节静态 StreamBuffer；
-4. `PinClaim::Report()` 与（可选的）`GpioManager::Report()`：仅在 `Cfg::VerboseBoot` 为真时输出。
+| 模块类 | order | `Init()` | 任务 | 优先级 / 栈 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `Watchdog` | 10 | 有 | `IWDG` | 7 / 192 字 | 打开 LSI、检查 IWDG 复位（故障码 `17`）；任务内配置 IWDG 并在收到通知时喂狗 |
+| `Esp8266` | 20 | 有 | — | — | 配置 USART2（PA2 TX / PA3 RX）与 RXNE 中断，接收数据进入 128 字节静态 StreamBuffer |
+| `Telemetry` | 30 | 无 | `Status` | 6 / 512 字 | 每 5 ms 轮询 ESP 串口解析状态帧；每 500 ms 调用 `Watchdog::Kick()` |
 
-任务创建顺序：`IWDG`（优先级 7，栈 192 字）→ `Status`（优先级 6，栈 512 字）。`Watchdog::Run` 的句柄存入 `Telemetry::Context::watchdogTask`，供状态任务发通知喂狗。
+`Cfg::EnableWatchdog = false` 时 `Watchdog` 的 `Enabled` 为 false，整个模块不注册（不初始化 LSI、不创建任务），`Watchdog::Kick()` 变为空操作。
 
-> 设备对象与任务存储都必须比引用它们的任务活得久，放在匿名命名空间即可。构造函数只保存配置和绑定回调，寄存器操作放在初始化入口；依赖 RTOS 延时的动作放到所属任务入口。
+> 设备对象与任务存储都必须比引用它们的任务活得久，放在匿名命名空间或模块的 .cpp 中即可。构造函数只保存配置和绑定回调，寄存器操作放在初始化入口；依赖 RTOS 延时的动作放到任务入口。
 
 ## 4 添加一个普通 C++ 模块
 
-以下计数模块无需 GPIO。将它保存到 `User/App/Counter.hpp`。
+模块就是一个带静态成员的类 + 一行 `MODULE_REGISTER`，[Utils/Module.hpp](Utils/Module.hpp) 负责登记、排序、初始化和建任务。**不需要修改 `Board.cpp`**。
+
+以下计数模块放到 `User/App/Counter.hpp`：
 
 ```cpp
 #pragma once
-#include <cstdint>
-#include "Utils/Task.hpp"
+#include "FreeRTOS.h"
+#include "task.h"
 
 class Counter {
 public:
-    void Init() { value_ = 0; }
-    void Step() { ++value_; }
+    static constexpr const char *TaskName = "Counter"; // 任务名，最长 7 个字符
+    static constexpr UBaseType_t Priority = 3;         // 0..7
+    static constexpr uint32_t StackWords = 192;        // 栈深度，单位字（4 字节）
 
-    static void Run(Counter *self) {
+    static void Init() { value_ = 0; }                 // 可选：调度器启动前执行
+    static void Run() {                                // 可选：任务入口
         TickType_t wake = xTaskGetTickCount();
         for (;;) {
-            self->Step();
+            ++value_;
             vTaskDelayUntil(&wake, pdMS_TO_TICKS(100));
         }
     }
 
 private:
-    uint32_t value_ = 0;
+    static inline uint32_t value_ = 0;                 // C++17 内联静态成员，位于 .bss
 };
 ```
 
-在 `Io/Board.cpp` 包含 `App/Counter.hpp` 和 `Utils/Task.hpp`。在匿名命名空间声明模块和任务存储，在 `Board::Init()` 中调用 `counter.Init()`，再从 `Board::StartTasks()` 创建任务。
+再在 `User/App/Counter.cpp` 里登记，并指定初始化顺序（`order` 越小越早）：
 
 ```cpp
-// Board.cpp 的匿名命名空间
-Counter counter;
-Task::Storage<128> counterTask;
+#include "Counter.hpp"
+#include "Utils/Module.hpp"
 
-// Board::StartTasks() 的函数体
-counterTask.Start<Counter::Run>("Counter", &counter, 3);
+MODULE_REGISTER (Counter, 40);
 ```
 
-`128` 是以字为单位的栈深度，在当前目标上等于 512 字节。`3` 是 FreeRTOS 优先级。每个任务独占一份 `Task::Storage`，其中包含栈和 TCB，由链接器计入 RAM。`Start()` 返回任务句柄，可用 `uxTaskGetStackHighWaterMark()` 在运行中检查余量（单位同样是字）。FreeRTOS 动态分配已关闭，新增队列时使用 `xQueueCreateStatic()` 并提供缓冲区。对于只在收到数据时执行的模块，可以从现有任务直接调用 `Step()`。
+规则与可选配置：
+
+| 成员 | 是否必需 | 说明 |
+| --- | --- | --- |
+| `static void Init()` | 可选 | 调度器启动前调用，按 `order` 升序执行；可用于寄存器配置、打开时钟等 |
+| `static void Run()` | 可选 | 声明后自动创建静态任务（栈 + TCB 位于 `.bss`），且只能声明一次 |
+| `TaskName` | 有 `Run()` 时必需 | FreeRTOS 任务名，最长 7 个字符（`configMAX_TASK_NAME_LEN = 8` 含结尾 NUL） |
+| `Priority` | 有 `Run()` 时必需 | 0..`configMAX_PRIORITIES - 1`（当前 0..7），越界在编译期报错 |
+| `StackWords` | 有 `Run()` 时必需 | 栈深度，单位字；不得小于 `configMINIMAL_STACK_SIZE`（128 字） |
+| `static constexpr bool Enabled` | 可选 | 为 `false` 时整个模块不登记（默认 `true`） |
+
+实现要点：
+
+- 登记发生在 `RuntimeInit()` 执行 `.init_array` 时（早于 `main()` 和 `Board::Init()`），所以**不能**在 `MODULE_REGISTER` 的全局对象里做初始化业务，只让它登记即可。
+- `MODULE_REGISTER` 写在自己的 `.cpp` 中（不要放头文件，避免多个编译单元重复登记），类名可带命名空间：`MODULE_REGISTER (App::Counter, 40)`。
+- 模块之间通过公开的静态接口协作，例如 `Watchdog::Kick()`、`GpioManager::Get<T>()`；不要跨模块互相 `Init()`。
+- 模块数量上限为 `Cfg::MaxModules`（默认 16），超出时在 `Module::InitAll()` 报告故障码 `18`。
+- `Cfg::VerboseBoot = true` 时，启动日志会列出已登记模块：`[module] 3 module(s), capacity 16`，每项包含 `order`、是否有 `Init()` 和任务名，可用来确认模块是否注册成功。
+- 需要多个同类型实例（例如多个 LED、多个按键）时，不要用模块注册，直接用下一节的 `GpioManager` 管理实例；任务可继续用 `Task::Storage` 手工创建（见下）。
+
+只用 `Task::Storage` 手工创建一个任务（适合需要上下文的实例）：
+
+```cpp
+Task::Storage<128> counterTask;              // 128 字 = 512 字节
+counterTask.Start<Counter::Run>("Counter", &state, 3);
+```
+
+`Start()` 返回任务句柄，可用 `uxTaskGetStackHighWaterMark()` 在运行中检查余量（单位同样是字）。FreeRTOS 动态分配已关闭，新增队列时使用 `xQueueCreateStatic()` 并提供缓冲区。对于只在收到数据时执行的逻辑，也可以直接从现有任务调用对应的 `Step()`。
 
 ## 5 接入使用 GPIO 的设备
+
+不再需要 `GpioType` / `ExpandType` 之类的分类枚举：**设备类型就是 C++ 类本身**，`GpioManager::Get<T>()` 按具体类型匹配（内部用模板静态变量 `TypeId<T>` 的地址作为类型标识）；外设配置结构（`SPI_InitTypeDef`、`I2C_InitTypeDef`、`TIM_TimeBaseInitTypeDef`、`ADC_InitTypeDef`、`DMA_InitTypeDef` 等）直接作为驱动类的成员保存，外设占用用 `PinClaim::ClaimPeripheral()` 登记。原来的 `Expand.hpp` 已删除，新的驱动只需一个类，按需暴露静态或成员接口。
 
 1. 在 `User/Io/Expands/` 编写驱动。继承 `Gpio`，并在构造函数保存 GPIO 配置。需要额外初始化时，定义 `static void oninit(MyDevice*)` 并在构造函数中调用 `RegisterFunc<&MyDevice::oninit>()`。
 2. 在 `Board.cpp` 保存设备对象，在 `Board::Init()` 调用 `GpioManager::Init(device, "Device")`。框架在设置 GPIO 前登记设备主引脚。额外引脚和独占外设由驱动通过 `PinClaim::Claim()` 和 `ClaimPeripheral()` 登记。共享总线由板级先配置，再传给使用它的设备。
@@ -116,6 +147,23 @@ public:
     static void oninit(Led *self) {
         GPIO_WriteBit(self->Periph, self->def.GPIO_Pin, Bit_RESET);
     }
+};
+```
+
+带外设配置的驱动（替代原 `SPIExpand` 等结构）：
+
+```cpp
+class W25Qxx : public Gpio {
+public:
+    W25Qxx() : Gpio(GPIOA, GPIO_InitTypeDef{GPIO_Pin_4, GPIO_Speed_50MHz, GPIO_Mode_Out_PP}) {
+        RegisterFunc<&W25Qxx::oninit>();
+    }
+    static void oninit(W25Qxx *self) {
+        PinClaim::ClaimPeripheral(SPI1, "W25Qxx");   // CS 引脚由 GpioManager 登记
+        // 在这里或由板级初始化 SPI1，配置保存在成员 spi_ 中
+    }
+private:
+    SPI_InitTypeDef spi_{};                          // 配置随对象保存，无需共享 union/基类
 };
 ```
 
@@ -150,7 +198,7 @@ public:
 
 **看门狗与状态任务**：
 
-- **IWDG** 默认启用。`Board::Init()` 准备 LSI，调度器启动后 `Watchdog::Run` 任务配置 IWDG（预分频 64、重装值 1249，按 40 kHz LSI 约 2 秒，实际随 LSI 频率变化）。`Status` 任务每 500 ms 完成一轮工作后通过 `xTaskNotifyGive()` 通知看门狗任务，看门狗收到通知才喂狗。IWDG 初始化失败打印故障码 `16`，IWDG 复位后的下次启动打印 `17`。通过 `Cfg::EnableWatchdog` 可关闭。
+- **IWDG** 默认启用。`Watchdog` 模块的 `Init()` 在调度器启动前准备 LSI 并检查上次是否为 IWDG 复位（故障码 `17`）；调度器启动后 `IWDG` 任务配置 IWDG（预分频 64、重装值 1249，按 40 kHz LSI 约 2 秒，实际随 LSI 频率变化），随后只在收到通知时重装计数器。`Status` 任务每 500 ms 完成一轮工作后调用 `Watchdog::Kick()`（内部 `xTaskNotifyGive()`）喂狗。IWDG 初始化失败打印故障码 `16`。通过 `Cfg::EnableWatchdog` 可关闭整个模块，此时 `Kick()` 为空操作。
 - **任务间通信**：当前使用任务通知（`xTaskNotifyGive` / `ulTaskNotifyTake`）。需要队列或信号量时用 `xQueueCreateStatic()` / `xSemaphoreCreateBinaryStatic()` 等静态接口，缓冲区与控制块放在 `.bss`。多个任务共用的数据由应用负责同步。
 
 ## 7 ESP8266EX 与 JSON 遥测
@@ -169,6 +217,7 @@ public:
 | 模块 | 头文件 | 编译开关 | 说明 |
 | --- | --- | --- | --- |
 | 静态任务 | [Task.hpp](Utils/Task.hpp) | — | `Task::Storage<N>` 提供栈与 TCB，`Start<Entry>()` 创建任务 |
+| 模块注册 | [Module.hpp](Utils/Module.hpp) | — | `MODULE_REGISTER(类名, order)` 自动登记、排序、初始化与建任务 |
 | 计时 | [TimerUtil.hpp](Utils/TimerUtil.hpp) | — | 基于 FreeRTOS tick 的毫秒计时与周期判定 |
 | 串口输出 | [Serial.hpp](Utils/Serial.hpp) | — | USART1 PA9 只发不收，`Init/Str/Dec/Hex/Put`，约 300 B |
 | 故障通道 | [Fault.hpp](Utils/Fault.hpp) | `FAULT_POLICY_RESET` | `Report` 只记录，`Panic` 停机 |
@@ -240,6 +289,7 @@ panel.FlushDirty([](St7789 &p, const Display::Rect &r) { p.Push(r); });
 | 14 | `TaskReturned` | 任务入口直接 return |
 | 16 | `WatchdogInit` | IWDG 或 LSI 初始化失败 |
 | 17 | `WatchdogReset` | 上次复位来自 IWDG（正常记录，不停机） |
+| 18 | `ModuleTableFull` | 模块注册表满（`Cfg::MaxModules`），在 `Module::InitAll()` 中报告 |
 
 新增故障只追加枚举，不要再塞字符串。
 
@@ -252,6 +302,7 @@ panel.FlushDirty([](St7789 &p, const Display::Rect &r) { p.Push(r); });
 | `VerboseBoot` | `true` | 启动日志、`PinClaim::Report()` 与 `GpioManager` 注册表打印 |
 | `EnableWatchdog` | `true` | 是否创建 IWDG 看门狗任务 |
 | `Esp8266Baud` | `115200` | USART2 波特率 |
+| `MaxModules` | `16` | 模块注册表容量（`MODULE_REGISTER` 数量上限） |
 | `MaxGpioPins` | `12` | `GpioManager` 注册表容量（每项 4 字节） |
 | `MaxPinClaims` | `12` | 引脚占用登记表容量 |
 | `MaxPeripheralClaims` | `4` | 外设占用登记表容量 |
@@ -265,6 +316,9 @@ newlib 的 `printf` 链路在这颗片子上约 6.5 KB（`_vfprintf_r`、`__udiv
 
 **任务里调用 `Delay_Ms()` 后卡死或调度异常？**
 WCH 的 `Delay_Ms()` / `Delay_Us()` 会改写 SysTick，与 FreeRTOS 时基冲突。只能在调度器启动之前（如 `Board::Init()` 中）使用；任务内改用 `vTaskDelay()` / `vTaskDelayUntil()`。
+
+**新加的模块为什么没有运行？**
+先确认 `MODULE_REGISTER (类名, order)` 写在模块自己的 `.cpp` 里（`User/` 下的 `.cpp` 会自动参与编译），并且 `Enabled` 不是 `false`；再打开 `Cfg::VerboseBoot` 看启动日志中的 `[module] N module(s)` 清单是否包含它。还需要确认该模块的 `Init()` 或 `Run()` 是 `public` 的静态成员。可重复调用 `Module::InitAll()` / `Module::StartAll()` 不会重复执行。
 
 **任务栈多大才够？**
 栈以字为单位，默认帧里的局部变量、大型临时对象都算在内。参考默认值：`Status` 512 字（其中行缓冲与 JSON 回显缓冲已移到 `.bss`）、`IWDG` 192 字。运行中用 `uxTaskGetStackHighWaterMark()` 查看余量；出现故障码 `2` 时串口会先打印 `[stack] overflow task=<名字> free=<剩余字数>`。

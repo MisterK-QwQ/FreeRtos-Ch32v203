@@ -6,6 +6,7 @@
 #include "stream_buffer.h"
 #include "Io/PinClaim.hpp"
 #include "Utils/Fault.hpp"
+#include "Utils/Module.hpp"
 #include "ch32v20x_conf.h"
 
 namespace {
@@ -17,7 +18,7 @@ StreamBufferHandle_t rx = nullptr;
 
 }  // namespace
 
-void Esp8266::Init() {
+void Esp8266::Init () {
     PinClaim::Claim (GPIOA, GPIO_Pin_2 | GPIO_Pin_3, "ESP8266EX UART");
     PinClaim::ClaimPeripheral (USART2, "ESP8266EX UART");
     rx = xStreamBufferCreateStatic (sizeof rxStorage, 1, rxStorage, &rxControl);
@@ -66,3 +67,4 @@ extern "C" void USART2_IRQHandler() {
     }
 }
 
+MODULE_REGISTER (Esp8266, 20);

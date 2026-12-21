@@ -14,6 +14,9 @@ constexpr bool VerboseBoot = true;
 constexpr bool EnableWatchdog = true;
 constexpr uint32_t Esp8266Baud = 115200;
 
+/** 模块注册表容量（MODULE_REGISTER 的数量上限） */
+constexpr size_t MaxModules = 16;
+
 /** 注册表容量（只影响 4 字节/项） */
 constexpr size_t MaxGpioPins = 12;
 

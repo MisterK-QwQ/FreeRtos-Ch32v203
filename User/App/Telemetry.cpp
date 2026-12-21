@@ -1,14 +1,15 @@
 #include "Telemetry.hpp"
 
 #include "Io/Expands/Esp8266.hpp"
+#include "Io/Expands/Watchdog.hpp"
 #include "Utils/JsonTool.hpp"
 #include "Utils/LineTool.hpp"
+#include "Utils/Module.hpp"
 #include "Utils/Serial.hpp"
 #include "Utils/TimerUtil.hpp"
 
 #include <string.h>
 
-namespace Telemetry {
 namespace {
 
 #if JSON_TOOL_ENABLE_PARSE && JSON_TOOL_ENABLE_WRITE && LINE_TOOL_ENABLE
@@ -145,7 +146,7 @@ EspStatusReader receiver;
 
 }  // namespace
 
-void Run (Context *context) {
+void Telemetry::Run () {
     // 5 ms tick + 500 ms heartbeat cadence.
     TimerUtil heartbeat;
     TickType_t wake = xTaskGetTickCount();
@@ -155,7 +156,7 @@ void Run (Context *context) {
         receiver.Poll();
 #endif
         if (heartbeat.hasTimedElapsed (500, true)) {
-            if (context->watchdogTask != nullptr) xTaskNotifyGive (context->watchdogTask);
+            Watchdog::Kick();
 #if JSON_TOOL_ENABLE_PARSE && JSON_TOOL_ENABLE_WRITE && LINE_TOOL_ENABLE
             if (rejectedFrames != 0) {
                 Serial::Str ("[esp8266] rejected_json=");
@@ -169,4 +170,4 @@ void Run (Context *context) {
     }
 }
 
-}  // namespace Telemetry
+MODULE_REGISTER (Telemetry, 30);
