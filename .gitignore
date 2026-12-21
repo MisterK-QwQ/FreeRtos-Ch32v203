@@ -1,0 +1,7 @@
+.pio/
+.vscode/c_cpp_properties.json
+.vscode/launch.json
+__pycache__/
+compile_commands.json
+platformio.local.ini
+.codegraph/

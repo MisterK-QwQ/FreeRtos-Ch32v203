@@ -1,0 +1,5 @@
+{
+  "//": "工程源文件统一使用 GB18030（GBK 的超集）编码，避免 VSCode 按 UTF-8 打开出现乱码、保存时又把中文写坏。",
+  "files.encoding": "gb18030",
+  "files.autoGuessEncoding": false
+}
